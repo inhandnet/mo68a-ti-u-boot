@@ -28,13 +28,24 @@ int dram_init(void)
 	return ret;
 }
 
+__weak int board_fixup_dram_banks(void)
+{
+	return 0;
+}
+
 int dram_init_banksize(void)
 {
 	s32 ret;
 
 	ret = fdtdec_setup_memory_banksize();
-	if (ret)
+	if (ret) {
 		printf("Error setting up memory banksize. %d\n", ret);
+		return ret;
+	}
+
+	ret = board_fixup_dram_banks();
+	if (ret)
+		printf("Error fixing up memory banksize. %d\n", ret);
 
 	return ret;
 }

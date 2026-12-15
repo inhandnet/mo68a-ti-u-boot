@@ -370,6 +370,61 @@ static void __maybe_unused detect_enable_spinand(void *blob)
 	}
 }
 
+/*
+ * [Mo 68A wucl] R5 SPL programs the detected DRAM size into V2A SDRAM_IDX
+ * (drivers/ram/k3-ddrss/k3-ddrss.c).  The A72 stages have no DDRSS driver, so
+ * they read it back out of the decoder -- what U-Boot hands the kernel is then
+ * what the hardware decodes.  Hard-coded because the A72 DT has no DDRSS node.
+ */
+#define DDRSS0_V2A_CTL_REG		((void *)(uintptr_t)0x02980020)
+#define DDRSS_V2A_SDRAM_IDX(v)		(((v) >> 5) & 0x1f)
+
+/* SDRAM_IDX is log2(size) - 16, so these are the encodings we accept. */
+#define DDRSS_V2A_SDRAM_IDX_MIN		14	/* 1 GiB */
+#define DDRSS_V2A_SDRAM_IDX_MAX		19	/* 32 GiB */
+
+int board_fixup_dram_banks(void)
+{
+	u64 total, placed = 0;
+	u32 idx;
+	int bank;
+
+	idx = DDRSS_V2A_SDRAM_IDX(readl(DDRSS0_V2A_CTL_REG));
+	if (idx < DDRSS_V2A_SDRAM_IDX_MIN || idx > DDRSS_V2A_SDRAM_IDX_MAX) {
+		printf("DDR: V2A SDRAM_IDX %u is out of range, keeping the device-tree size\n",
+		       idx);
+		return 0;
+	}
+
+	total = 1ULL << (idx + 16);
+
+	for (bank = 0; bank < CONFIG_NR_DRAM_BANKS; bank++) {
+		u64 take = total - placed;
+
+		/* Low bank keeps its DT size, highest absorbs the rest. */
+		if (bank < CONFIG_NR_DRAM_BANKS - 1 &&
+		    gd->bd->bi_dram[bank].size < take)
+			take = gd->bd->bi_dram[bank].size;
+
+		gd->bd->bi_dram[bank].size = take;
+
+		/* A bank the fitted size does not reach must not be published. */
+		if (!take)
+			gd->bd->bi_dram[bank].start = 0;
+
+		placed += take;
+	}
+
+	if (placed != total) {
+		printf("DDR: only %u MiB of %u MiB fits in %d banks\n",
+		       (u32)(placed >> 20), (u32)(total >> 20),
+		       CONFIG_NR_DRAM_BANKS);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 #if defined(CONFIG_XPL_BUILD)
 void spl_perform_fixups(struct spl_image_info *spl_image)
 {

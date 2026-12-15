@@ -11,6 +11,13 @@
 int dram_init(void);
 int dram_init_banksize(void);
 
+/*
+ * Board hook run after the banks are read from the DT, before
+ * show_dram_config() prints them and arch_fixup_fdt() hands them to the
+ * kernel.  Override where the fitted size is only known at run time.
+ */
+int board_fixup_dram_banks(void);
+
 void fixup_ddr_driver_for_ecc(struct spl_image_info *spl_image);
 void fixup_memory_node(struct spl_image_info *spl_image);
 int k3_mem_map_init(void);

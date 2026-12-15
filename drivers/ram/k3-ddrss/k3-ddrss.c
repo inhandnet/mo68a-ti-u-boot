@@ -654,6 +654,170 @@ void k3_lpddr4_start(struct k3_ddrss_desc *ddrss)
 	}
 }
 
+#if IS_ENABLED(CONFIG_K3_J721E_DDRSS)
+/*
+ * [Mo 68A wucl] One firmware serves both the 4 GB and the 8 GB board, so the
+ * DT size is only a default and MR8 says what is really fitted.  MR8 is
+ * readable only once the controller runs, hence after k3_lpddr4_start();
+ * re-programming V2A here is safe because SDRAM_IDX takes effect only on the
+ * MSMC2DDR bridge and SPL still runs from MCU SRAM.
+ */
+
+#define LPDDR4_MR8				8
+
+/*
+ * READ_MODEREG = (device mask << 8) | MR address.  Undocumented by TI and
+ * Cadence; measured: 0x001/0x003/0x00f return zero without error, only the
+ * full 0x1ff produces data.
+ */
+#define LPDDR4_MRR_DEV_MASK			0x1ff
+#define LPDDR4_READ_MODEREG(mr)			((LPDDR4_MRR_DEV_MASK << 8) | (mr))
+
+/* JESD209-4 MR8: OP[5:2] is the density of one device. */
+#define LPDDR4_MR8_DENSITY(op8)			(((op8) >> 2) & 0xf)
+
+/*
+ * One byte per lane of the 32-bit bus.  The result is 40 bits wide, but the
+ * fifth byte reads 0x01 on both variants and is not a device response.
+ */
+#define LPDDR4_MRR_DATA_LANES			4
+
+/* JESD209-4 MR8 OP[5:2] -> gigabits per device; 0 marks a reserved code. */
+static const u8 k3_ddrss_lpddr4_density_gbit[16] = {
+	4, 6, 8, 12, 16, 24, 32,
+};
+
+/* Returns the fitted size in bytes, or 0 if it could not be established. */
+static u64 k3_ddrss_lpddr4_detect_size(struct k3_ddrss_desc *ddrss)
+{
+	u64 mmr = 0, size;
+	unsigned int i, devices = 0;
+	u8 status = 0, op8 = 0, gbit;
+	u32 ret;
+
+	ret = ddrss->driverdt->getmmrregister(&ddrss->pd,
+					      LPDDR4_READ_MODEREG(LPDDR4_MR8),
+					      &mmr, &status);
+	if (ret || status) {
+		printf("DDR: MR8 read failed (ret %u, status 0x%02x)\n",
+		       ret, status);
+		return 0;
+	}
+
+	/*
+	 * Every device answers on its own lane with the same value, so a
+	 * disagreement means the read is wrong, not the population.  An x16
+	 * part covers two lanes and only one answers, so count rather than
+	 * assume.
+	 */
+	for (i = 0; i < LPDDR4_MRR_DATA_LANES; i++) {
+		u8 lane = (mmr >> (i * 8)) & 0xff;
+
+		if (!lane)
+			continue;
+		if (op8 && lane != op8) {
+			printf("DDR: MR8 lanes disagree (0x%02x vs 0x%02x)\n",
+			       op8, lane);
+			return 0;
+		}
+		op8 = lane;
+		devices++;
+	}
+
+	if (!devices) {
+		printf("DDR: MR8 returned no device data (0x%02x%08x)\n",
+		       (u32)(mmr >> 32), (u32)mmr);
+		return 0;
+	}
+
+	gbit = k3_ddrss_lpddr4_density_gbit[LPDDR4_MR8_DENSITY(op8)];
+	if (!gbit) {
+		printf("DDR: MR8 density code %u is reserved (MR8 0x%02x)\n",
+		       LPDDR4_MR8_DENSITY(op8), op8);
+		return 0;
+	}
+
+	/* 1 Gbit is 2^27 bytes. */
+	size = ((u64)gbit << 27) * devices;
+
+	/*
+	 * V2A encodes the size as log2, so a non-power-of-two cannot be
+	 * programmed.  Open-coded because is_power_of_2() takes an unsigned
+	 * long, 32 bits on the R5, which truncates 4 GiB and above to zero.
+	 */
+	if (size & (size - 1)) {
+		printf("DDR: %u x %u Gbit is %u MiB, which V2A cannot encode\n",
+		       devices, gbit, (u32)(size >> 20));
+		return 0;
+	}
+
+	return size;
+}
+
+static void k3_ddrss_lpddr4_fixup_size(struct k3_ddrss_desc *ddrss)
+{
+	u64 detected, remaining;
+	u32 v2a, idx;
+	int bank;
+
+	if (!ddrss->ddrss_ss_cfg) {
+		printf("DDR: no ss_cfg, cannot apply the detected size\n");
+		return;
+	}
+
+	detected = k3_ddrss_lpddr4_detect_size(ddrss);
+	if (!detected) {
+		printf("DDR: keeping the device-tree size %u MiB\n",
+		       (u32)(ddrss->ddr_ram_size >> 20));
+		return;
+	}
+
+	if (detected == ddrss->ddr_ram_size) {
+		debug("%s: MR8 confirms %u MiB\n", __func__,
+		      (u32)(detected >> 20));
+		return;
+	}
+
+	printf("DDR: %u MiB fitted, %u MiB in the device tree; using %u MiB\n",
+	       (u32)(detected >> 20), (u32)(ddrss->ddr_ram_size >> 20),
+	       (u32)(detected >> 20));
+
+	ddrss->ddr_ram_size = detected;
+
+	/*
+	 * The ECC maths and the fdt fixup both read the per-bank sizes.  Low
+	 * bank keeps its DT size, highest absorbs the rest -- the K3 map is a
+	 * fixed 2 GiB at 0x80000000 plus the remainder at 0x880000000.
+	 */
+	remaining = detected;
+	for (bank = 0; bank < CONFIG_NR_DRAM_BANKS; bank++) {
+		u64 take = remaining;
+
+		if (bank < CONFIG_NR_DRAM_BANKS - 1 &&
+		    ddrss->ddr_bank_size[bank] < remaining)
+			take = ddrss->ddr_bank_size[bank];
+
+		ddrss->ddr_bank_size[bank] = take;
+		remaining -= take;
+	}
+
+	idx = DDRSS_V2A_CTL_REG_SDRAM_IDX_CALC(ddrss->ddr_ram_size);
+	v2a = readl(ddrss->ddrss_ss_cfg + DDRSS_V2A_CTL_REG);
+	v2a = (v2a & DDRSS_V2A_CTL_REG_SDRAM_IDX_MASK) | idx;
+	writel(v2a, ddrss->ddrss_ss_cfg + DDRSS_V2A_CTL_REG);
+
+	/*
+	 * Later stages have no DDRSS driver and recover the size from this
+	 * field, so a failed write would stay silent until the kernel gets
+	 * the wrong map.
+	 */
+	if (readl(ddrss->ddrss_ss_cfg + DDRSS_V2A_CTL_REG) != v2a)
+		printf("DDR: V2A_CTL readback mismatch, address decoding is wrong\n");
+}
+#else
+static inline void k3_ddrss_lpddr4_fixup_size(struct k3_ddrss_desc *ddrss) { }
+#endif
+
 static void k3_ddrss_set_ecc_range_r0(u32 base, u64 start_address, u64 size)
 {
 	writel((start_address) >> 16, base + DDRSS_ECC_R0_STR_ADDR_REG);
@@ -1156,6 +1320,9 @@ static int k3_ddrss_probe(struct udevice *dev)
 		k3_ddrss_deassert_retention(ddrss);
 
 	k3_lpddr4_start(ddrss);
+
+	/* The controller is up: MR8 is readable now. */
+	k3_ddrss_lpddr4_fixup_size(ddrss);
 
 	if (is_lpm_resume)
 		k3_ddrss_lpm_resume(ddrss);
